@@ -41,7 +41,7 @@ IC_VAL = 0.0  # Initial condition for network state (used by cluster scripts bel
 
 
 def run_network_batched(J, U, V, g, gamma, dt, inputs, n_cond=1, T=None, ic_val=0.0,
-                        nonlinearity='tanh', b=None, g_I=None):
+                        nonlinearity='tanh', b=None, g_I=None, W_fb=None):
     """
     Run batched RNN forward pass.
 
@@ -51,6 +51,9 @@ def run_network_batched(J, U, V, g, gamma, dt, inputs, n_cond=1, T=None, ic_val=
         Recurrent weight matrices for B RNNs
     U : (B, N, n_inputs) or None
         Input weight matrices. None for no external inputs.
+    W_fb : (B, N, n_outputs) or None
+        Output-feedback weight matrices. When provided, y[t-1] is mapped back into
+        hidden dynamics as an additive drive (analogous to external input).
     V : (B, N, n_outputs)
         Output weight matrices
     g : (B,)
@@ -113,12 +116,18 @@ def run_network_batched(J, U, V, g, gamma, dt, inputs, n_cond=1, T=None, ic_val=
         if g_I is not None: #add inhibitory term based on mean firing rate of each unit
             rec_input = rec_input - g_I * phi_prev.mean(dim=1, keepdim=True)
 
+        drive = scale * rec_input
         if has_inputs:
             # External input: (B, n_cond, n_inputs) @ (B, n_inputs, N)
             ext_input = torch.einsum('bci,bni->bcn', inputs_expanded[:, :, t - 1, :], U)  # (B, n_cond, N)
-            x[:, :, t, :] = (1 - dt) * prev + dt * (scale * rec_input + ext_input)
-        else:
-            x[:, :, t, :] = (1 - dt) * prev + dt * (scale * rec_input)
+            drive = drive + ext_input
+        if W_fb is not None:
+            # Causal output feedback: y[t-1] projected to hidden units
+            gamma_loop = (gamma + 1e-8).view(B, 1, 1)
+            y_prev = torch.einsum('bcn,bno->bco', phi_prev, V) / (N * gamma_loop)
+            fb_input = torch.einsum('bco,bno->bcn', y_prev, W_fb)
+            drive = drive + fb_input
+        x[:, :, t, :] = (1 - dt) * prev + dt * drive
 
     if nonlinearity == 'tanh':
         phi = torch.tanh(x)  # (B, n_cond, T, N)
@@ -134,7 +143,7 @@ def run_network_batched(J, U, V, g, gamma, dt, inputs, n_cond=1, T=None, ic_val=
 
 
 def compute_energy_batched(J, U, V, g, gamma, dt, inputs, targets, beta, ic_val=0.0,
-                           nonlinearity='tanh', b=None, g_I=None):
+                           nonlinearity='tanh', b=None, g_I=None, W_fb=None):
     """
     Compute energy for Gibbs distribution (batched).
 
@@ -176,7 +185,7 @@ def compute_energy_batched(J, U, V, g, gamma, dt, inputs, targets, beta, ic_val=
     T = targets.shape[1]
 
     _, phi, y = run_network_batched(J, U, V, g, gamma, dt, inputs, n_cond=n_cond, T=T, ic_val=ic_val,
-                                    nonlinearity=nonlinearity, b=b, g_I=g_I)
+                                    nonlinearity=nonlinearity, b=b, g_I=g_I, W_fb=W_fb)
 
     # MSE per RNN: mean over (n_cond, T, n_outputs), result is (B,)
     # targets is (n_cond, T, n_outputs), y is (B, n_cond, T, n_outputs)
@@ -193,6 +202,9 @@ def compute_energy_batched(J, U, V, g, gamma, dt, inputs, targets, beta, ic_val=
     if U is not None:
         U_norm = (U ** 2).sum(dim=(1, 2))  # (B,)
         prior_sum = prior_sum + U_norm
+    if W_fb is not None:
+        W_fb_norm = (W_fb ** 2).sum(dim=(1, 2))  # (B,)
+        prior_sum = prior_sum + W_fb_norm
     energy_prior = (0.5 / beta) * prior_sum
 
     energy = energy_likelihood + energy_prior  # (B,)
@@ -212,7 +224,7 @@ def sgld_step_batched_clipped(
     beta, step_size,
     clip_norm=1.0,
     ic_val=0.0,
-    nonlinearity='tanh', b=None, g_I=None,
+    nonlinearity='tanh', b=None, g_I=None, W_fb=None,
 ):
     """
     SGLD with gradient NORM clipping (per batch element).
@@ -228,6 +240,8 @@ def sgld_step_batched_clipped(
         Input weights (requires_grad=True). None for no external inputs.
     V : (B, ...) tensor
         Output weights (requires_grad=True)
+    W_fb : (B, ...) tensor or None
+        Optional output-feedback weights (requires_grad=True).
     g, gamma : (B,)
         Per-RNN hyperparameters
     dt : float
@@ -265,19 +279,33 @@ def sgld_step_batched_clipped(
     # Forward pass and energy computation
     energy, mse, phi, y = compute_energy_batched(
         J, U, V, g, gamma, dt, inputs, targets, beta, ic_val=ic_val,
-        nonlinearity=nonlinearity, b=b, g_I=g_I
+        nonlinearity=nonlinearity, b=b, g_I=g_I, W_fb=W_fb
     )
 
     # Total energy is sum over batch (for gradient computation)
     total_energy = energy.sum()
 
     # Compute gradients
-    params = (J, U, V) if U is not None else (J, V)
-    grads = torch.autograd.grad(total_energy, params, create_graph=False)
+    params = [J]
     if U is not None:
-        grad_J, grad_U, grad_V = grads
-    else:
-        grad_J, grad_V = grads
+        params.append(U)
+    params.append(V)
+    if W_fb is not None:
+        params.append(W_fb)
+    grads = torch.autograd.grad(total_energy, tuple(params), create_graph=False)
+
+    idx = 0
+    grad_J = grads[idx]
+    idx += 1
+    grad_U = None
+    if U is not None:
+        grad_U = grads[idx]
+        idx += 1
+    grad_V = grads[idx]
+    idx += 1
+    grad_W_fb = None
+    if W_fb is not None:
+        grad_W_fb = grads[idx]
 
     # Noise scale (isotropic, no preconditioning)
     noise_scale = np.sqrt(2.0 * step_size / beta)
@@ -290,6 +318,9 @@ def sgld_step_batched_clipped(
         if U is not None:
             grad_norm_U = grad_U.view(B, -1).norm(dim=1)  # (B,)
             norm_sq = norm_sq + grad_norm_U**2
+        if W_fb is not None:
+            grad_norm_W_fb = grad_W_fb.view(B, -1).norm(dim=1)  # (B,)
+            norm_sq = norm_sq + grad_norm_W_fb**2
         grad_norm = torch.sqrt(norm_sq)  # (B,)
 
         # Compute clip factor per batch element: min(1, clip_norm / grad_norm)
@@ -304,6 +335,8 @@ def sgld_step_batched_clipped(
         V.add_(-step_size * grad_V * clip_reshape + noise_scale * torch.randn_like(V))
         if U is not None:
             U.add_(-step_size * grad_U * clip_reshape + noise_scale * torch.randn_like(U))
+        if W_fb is not None:
+            W_fb.add_(-step_size * grad_W_fb * clip_reshape + noise_scale * torch.randn_like(W_fb))
 
     # Return tensors (no .item() - stays on GPU)
     return mse.detach(), energy.detach(), phi.detach(), y.detach(), clipped_mask.detach(), grad_norm.detach()

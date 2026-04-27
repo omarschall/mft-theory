@@ -138,9 +138,9 @@ def update_extensive_tasks_general(d, C_rr, C, S, N_samples, dt, alpha, conj_Z=F
     return C_updated, S_updated
 
 
-def sample_W_optimized(sigma_mn_all, D, N, n_var=1, seed=None):
+def sample_W_optimized(sigma_mn_all, D, N, n_var=1, seed=None, device=0):
     # Use CPU or GPU depending on availability
-    device = 0
+    device = device
 
     # Get dimensions
     R = sigma_mn_all.shape[0]
@@ -256,7 +256,9 @@ def sample_W_optimized_with_barcodes(sigma_mn_all, D, N, f=1, n_var=1, seed=None
 #but I want the barcodes to be sampled from an exponential distribution with some parameter lambda
 #rather than a Bernoulli distribution
 def sample_W_optimized_with_exponential_barcodes(sigma_mn_all, D, N, lambda_barcode, seed=None, n_var=1,
-                                                 D_within_task_granular=False, barcodes_within_task_granular=False):
+                                                 D_within_task_granular=False, barcodes_within_task_granular=False,
+                                                 m_n_barcodes_separate=False, no_n_barcodes=False,
+                                                 gamma_k_parameter=1):
     # Use CPU or GPU depending on availability
     device = 0
 
@@ -298,11 +300,21 @@ def sample_W_optimized_with_exponential_barcodes(sigma_mn_all, D, N, lambda_barc
     #that is a random sample from an exponential distribution with parameter lambda_barcode
     #and it should be uniform across dimensions within a task (so no R shape)
     if barcodes_within_task_granular:
-        barcodes = torch.distributions.Exponential(lambda_barcode).sample((N_tasks, N, R)).to(device)
+        barcodes = torch.distributions.Gamma(gamma_k_parameter, lambda_barcode).sample((N_tasks, N, R)).to(device)
+        #barcodes = torch.distributions.Exponential(lambda_barcode).sample((N_tasks, N, R)).to(device)
         loadings[:,:,:R] = loadings[:,:,:R] * barcodes[:,:,:]
         loadings[:,:,R:] = loadings[:,:,R:] * barcodes[:,:,:]
+    elif m_n_barcodes_separate:
+        barcodes_m = torch.distributions.Gamma(gamma_k_parameter, lambda_barcode).sample((N_tasks, N)).to(device)
+        loadings[:,:,:R] = loadings[:,:,:R] * barcodes_m[:,:,None]
+        if no_n_barcodes:
+            pass
+        else:
+            barcodes_n = torch.distributions.Gamma(gamma_k_parameter, lambda_barcode).sample((N_tasks, N)).to(device)
+            loadings[:,:,R:] = loadings[:,:,R:] * barcodes_n[:,:,None]
+        barcodes = barcodes_m
     else:
-        barcodes = torch.distributions.Exponential(lambda_barcode).sample((N_tasks, N)).to(device)
+        barcodes = torch.distributions.Gamma(gamma_k_parameter, lambda_barcode).sample((N_tasks, N)).to(device)
         loadings[:,:,:R] = loadings[:,:,:R] * barcodes[:,:,None]
         loadings[:,:,R:] = loadings[:,:,R:] * barcodes[:,:,None]
 

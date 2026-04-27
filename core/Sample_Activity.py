@@ -50,3 +50,4 @@ def sample_activity(T_sim, dt_save, dt, W, phi_torch=phi_torch, avg_activity=Fal
     x_ret = x_save[int(T_save_delay/dt_save):].cpu().detach().numpy().squeeze()
     r_ret = r_save[int(T_save_delay/dt_save):].cpu().detach().numpy().squeeze()
     return x_ret, r_ret
+

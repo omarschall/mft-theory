@@ -17,6 +17,30 @@ import torch
 
 IC_VAL = 0.0  # Initial condition for network state (used by cluster scripts below)
 
+
+def _noise_kernel_disabled(noise_kernel):
+    """True if no hidden-state process noise (None or 'none')."""
+    return noise_kernel is None or (
+        isinstance(noise_kernel, str) and noise_kernel.lower() == "none"
+    )
+
+
+def _ou_update_eta(eta, dt, tau, sigma, B, n_cond, N, device, dtype, generator=None):
+    """
+    One AR(1) / discrete-time OU step with steady-state marginal variance sigma**2.
+    eta_{t+1} = a * eta_t + b * z, z ~ N(0, I), a = exp(-dt/tau), b = sigma * sqrt(1 - a^2).
+    """
+    a = float(np.exp(-dt / tau))
+    b = float(sigma * np.sqrt(max(0.0, 1.0 - a * a)))
+    z = torch.randn(
+        (B, n_cond, N),
+        device=device,
+        dtype=dtype,
+        generator=generator,
+    )
+    return a * eta + b * z
+
+
 # --- Original run_network_batched used by cluster scripts (run_rnn_cluster_sgld_jan29.py etc.) ---
 # def run_network_batched(J, U, V, g, gamma, dt, inputs):
 #     """U and inputs were required; ic was hardcoded to IC_VAL=0.0."""
@@ -41,7 +65,8 @@ IC_VAL = 0.0  # Initial condition for network state (used by cluster scripts bel
 
 
 def run_network_batched(J, U, V, g, gamma, dt, inputs, n_cond=1, T=None, ic_val=0.0,
-                        nonlinearity='tanh', b=None, g_I=None, W_fb=None):
+                        nonlinearity='tanh', b=None, g_I=None, W_fb=None, lambda_fb=1.0,
+                        noise_kernel=None, generator=None):
     """
     Run batched RNN forward pass.
 
@@ -54,6 +79,9 @@ def run_network_batched(J, U, V, g, gamma, dt, inputs, n_cond=1, T=None, ic_val=
     W_fb : (B, N, n_outputs) or None
         Output-feedback weight matrices. When provided, y[t-1] is mapped back into
         hidden dynamics as an additive drive (analogous to external input).
+    lambda_fb : float
+        Fixed feedback strength multiplier applied to the feedback input W_fb @ y[t-1].
+        Ignored when W_fb is None.
     V : (B, N, n_outputs)
         Output weight matrices
     g : (B,)
@@ -70,6 +98,12 @@ def run_network_batched(J, U, V, g, gamma, dt, inputs, n_cond=1, T=None, ic_val=
         Number of timesteps. Only used when inputs is None (inferred from inputs otherwise).
     ic_val : float
         Initial condition for network state x[:,:,0,:].
+    noise_kernel : None, str, or dict
+        Hidden-state process noise. None or 'none': no noise.
+        Dict with type='ou', 'tau' (correlation time), 'sigma' (steady-state std per
+        unit): online Ornstein-Uhlenbeck (AR(1)) noise added to the drive each step.
+    generator : torch.Generator or None
+        Optional RNG for the OU innovation (reproducibility).
 
     Returns
     -------
@@ -104,6 +138,21 @@ def run_network_batched(J, U, V, g, gamma, dt, inputs, n_cond=1, T=None, ic_val=
     # Scale factors: (B,) -> (B, 1, 1) for broadcasting
     scale = (g / np.sqrt(N)).view(B, 1, 1)
 
+    use_ou = False
+    tau, sigma_ou = None, None
+    if not _noise_kernel_disabled(noise_kernel):
+        if not isinstance(noise_kernel, dict):
+            raise TypeError("noise_kernel must be None, 'none', or a dict with type='ou'")
+        if noise_kernel.get("type", "ou") != "ou":
+            raise ValueError("noise_kernel['type'] must be 'ou'")
+        tau = float(noise_kernel["tau"])
+        sigma_ou = float(noise_kernel["sigma"])
+        if tau <= 0 or sigma_ou < 0:
+            raise ValueError("OU noise requires tau > 0 and sigma >= 0")
+        use_ou = sigma_ou > 0.0
+        if use_ou:
+            eta = torch.zeros((B, n_cond, N), dtype=dtype, device=device)
+
     for t in range(1, T):
         prev = x[:, :, t - 1, :]  # (B, n_cond, N)
         if nonlinearity == 'tanh':
@@ -126,7 +175,10 @@ def run_network_batched(J, U, V, g, gamma, dt, inputs, n_cond=1, T=None, ic_val=
             gamma_loop = (gamma + 1e-8).view(B, 1, 1)
             y_prev = torch.einsum('bcn,bno->bco', phi_prev, V) / (N * gamma_loop)
             fb_input = torch.einsum('bco,bno->bcn', y_prev, W_fb)
-            drive = drive + fb_input
+            drive = drive + lambda_fb * fb_input
+        if use_ou:
+            eta = _ou_update_eta(eta, dt, tau, sigma_ou, B, n_cond, N, device, dtype, generator)
+            drive = drive + eta
         x[:, :, t, :] = (1 - dt) * prev + dt * drive
 
     if nonlinearity == 'tanh':
@@ -143,7 +195,8 @@ def run_network_batched(J, U, V, g, gamma, dt, inputs, n_cond=1, T=None, ic_val=
 
 
 def compute_energy_batched(J, U, V, g, gamma, dt, inputs, targets, beta, ic_val=0.0,
-                           nonlinearity='tanh', b=None, g_I=None, W_fb=None):
+                           nonlinearity='tanh', b=None, g_I=None, W_fb=None, lambda_fb=1.0,
+                           noise_kernel=None, generator=None):
     """
     Compute energy for Gibbs distribution (batched).
 
@@ -184,8 +237,11 @@ def compute_energy_batched(J, U, V, g, gamma, dt, inputs, targets, beta, ic_val=
     n_cond = targets.shape[0]
     T = targets.shape[1]
 
-    _, phi, y = run_network_batched(J, U, V, g, gamma, dt, inputs, n_cond=n_cond, T=T, ic_val=ic_val,
-                                    nonlinearity=nonlinearity, b=b, g_I=g_I, W_fb=W_fb)
+    _, phi, y = run_network_batched(
+        J, U, V, g, gamma, dt, inputs, n_cond=n_cond, T=T, ic_val=ic_val,
+        nonlinearity=nonlinearity, b=b, g_I=g_I, W_fb=W_fb, lambda_fb=lambda_fb,
+        noise_kernel=noise_kernel, generator=generator,
+    )
 
     # MSE per RNN: mean over (n_cond, T, n_outputs), result is (B,)
     # targets is (n_cond, T, n_outputs), y is (B, n_cond, T, n_outputs)
@@ -224,7 +280,8 @@ def sgld_step_batched_clipped(
     beta, step_size,
     clip_norm=1.0,
     ic_val=0.0,
-    nonlinearity='tanh', b=None, g_I=None, W_fb=None,
+    nonlinearity='tanh', b=None, g_I=None, W_fb=None, lambda_fb=1.0,
+    noise_kernel=None, generator=None,
 ):
     """
     SGLD with gradient NORM clipping (per batch element).
@@ -242,6 +299,12 @@ def sgld_step_batched_clipped(
         Output weights (requires_grad=True)
     W_fb : (B, ...) tensor or None
         Optional output-feedback weights (requires_grad=True).
+    lambda_fb : float
+        Fixed feedback strength multiplier.
+    noise_kernel : None, 'none', or dict
+        See run_network_batched. Forward pass is stochastic if OU noise is active.
+    generator : torch.Generator or None
+        Optional RNG for OU innovations.
     g, gamma : (B,)
         Per-RNN hyperparameters
     dt : float
@@ -279,7 +342,8 @@ def sgld_step_batched_clipped(
     # Forward pass and energy computation
     energy, mse, phi, y = compute_energy_batched(
         J, U, V, g, gamma, dt, inputs, targets, beta, ic_val=ic_val,
-        nonlinearity=nonlinearity, b=b, g_I=g_I, W_fb=W_fb
+        nonlinearity=nonlinearity, b=b, g_I=g_I, W_fb=W_fb, lambda_fb=lambda_fb,
+        noise_kernel=noise_kernel, generator=generator,
     )
 
     # Total energy is sum over batch (for gradient computation)

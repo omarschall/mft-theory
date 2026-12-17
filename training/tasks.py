@@ -1,6 +1,11 @@
 import numpy as np
 import torch
 
+try:
+    from .tasks_grid import make_grid_io_from_sequences
+except ImportError:
+    from tasks_grid import make_grid_io_from_sequences
+
 # --- target curves ---
 def sig(t, k=80, c=0.5):
     z = np.clip(k * (t - c), -60.0, 60.0)
@@ -181,11 +186,29 @@ def make_task_batch(
     device=None,
     dtype=torch.float32,
     seed=None,
+    input_mode="scalar",
+    n_bins=None,
+    n_cols=None,
+    sensory_delay=0,
+    grid_value_bounds=(0.0, 1.0),
+    grid_pacman_column=None,
 ):
     """
     Main task generator returning tensors compatible with run_network_batched.
     If total_time is set, all generated sequences share that fixed length, independent
     of mode, jitter, H, and delay.
+
+    input_mode
+    ----------
+    ``"scalar"`` (default)
+        Same as before: input at time n is ``[y(n), ..., y(n+H-1)]`` (see
+        make_io_from_sequences).
+    ``"grid"``
+        Input at time n is a flattened ``(n_bins, n_cols)`` one-hot raster of
+        the curve (see training.tasks_grid.make_grid_io_from_sequences); targets
+        remain scalar ``f_target`` from the same ``Y_long`` with the same
+        ``delay``. Requires ``n_bins`` and ``n_cols``. ``H`` is ignored.
+        Optionally ``grid_pacman_column`` reserves a cleared column for visual f.
     """
     tt = np.linspace(0.0, t_end, T_total, dtype=np.float32)
     mode = mode.lower()
@@ -231,7 +254,23 @@ def make_task_batch(
         total_time=total_time,
         seed=seed,
     )
-    inputs_np, targets_np = make_io_from_sequences(Y_long, H=H, delay=delay)
+    input_mode = input_mode.lower()
+    if input_mode == "scalar":
+        inputs_np, targets_np = make_io_from_sequences(Y_long, H=H, delay=delay)
+    elif input_mode == "grid":
+        if n_bins is None or n_cols is None:
+            raise ValueError('input_mode="grid" requires n_bins and n_cols')
+        inputs_np, targets_np = make_grid_io_from_sequences(
+            Y_long,
+            n_bins=n_bins,
+            n_cols=n_cols,
+            delay=delay,
+            sensory_delay=sensory_delay,
+            grid_value_bounds=grid_value_bounds,
+            pacman_column=grid_pacman_column,
+        )
+    else:
+        raise ValueError('input_mode must be "scalar" or "grid"')
 
     if device is None:
         device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -251,7 +290,18 @@ def make_task_batch(
         "H": H,
         "delay": delay,
         "mode": mode,
+        "input_mode": input_mode,
     }
+    if input_mode == "grid":
+        metadata.update(
+            n_bins=n_bins,
+            n_cols=n_cols,
+            n_inputs_flat=n_bins * n_cols,
+            sensory_delay=int(sensory_delay),
+            grid_value_bounds=tuple(grid_value_bounds),
+            grid_flatten_order="row_bin_col",
+            grid_pacman_column=grid_pacman_column,
+        )
     return inputs, targets, loss_mask, metadata
 
 
@@ -277,6 +327,12 @@ def make_train_test_task_batches(
     dtype=torch.float32,
     train_overrides=None,
     test_overrides=None,
+    input_mode="scalar",
+    n_bins=None,
+    n_cols=None,
+    sensory_delay=0,
+    grid_value_bounds=(0.0, 1.0),
+    grid_pacman_column=None,
 ):
     """
     Builds train and test task batches with a shared fixed total_time.
@@ -294,6 +350,12 @@ def make_train_test_task_batches(
         gp_amplitude_range=gp_amplitude_range,
         device=device,
         dtype=dtype,
+        input_mode=input_mode,
+        n_bins=n_bins,
+        n_cols=n_cols,
+        sensory_delay=sensory_delay,
+        grid_value_bounds=grid_value_bounds,
+        grid_pacman_column=grid_pacman_column,
     )
     train_kwargs = dict(common)
     train_kwargs.update(
